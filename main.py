@@ -352,8 +352,13 @@ def gcs_client():
     return storage.Client.from_service_account_json(str(BASE_DIR / GCP_KEY_FILE))
 
 
-def upload_to_gcs(image_path, now):
-    blob = gcs_client().bucket(BUCKET_NAME).blob(f"feeds/{now:%Y%m%d}_feed.png")
+def posted_marker(bucket, now):
+    """'오늘 게시 완료' 표시용 작은 파일. 외부 트리거와 스케줄이 겹쳐도 중복 게시를 막는다."""
+    return bucket.blob(f"posted/{now:%Y%m%d}")
+
+
+def upload_to_gcs(bucket, image_path, now):
+    blob = bucket.blob(f"feeds/{now:%Y%m%d}_feed.png")
     retry(lambda: blob.upload_from_filename(str(image_path)), what="GCS 업로드")
     return blob
 
@@ -433,6 +438,13 @@ def main():
     if is_public_holiday(now):
         return 0
 
+    bucket = None
+    if not DRY_RUN:
+        bucket = gcs_client().bucket(BUCKET_NAME)
+        if posted_marker(bucket, now).exists():
+            log.info("오늘은 이미 게시했습니다. 종료합니다.")
+            return 0
+
     post_url = find_menu_post_url(now)
     if not post_url:
         log.error("이번 주 식단 글('%s')을 찾지 못했습니다.", expected_week_label(now))
@@ -460,9 +472,13 @@ def main():
     caption = f"🍱 {now:%Y년 %m월 %d일} {weekday}요일\n오늘의 학식입니다!\n#서일 #서일대 #학식"
     blob = None
     try:
-        blob = upload_to_gcs(card, now)
+        blob = upload_to_gcs(bucket, card, now)
         post_id = post_to_instagram(blob.public_url, caption)
         log.info("인스타그램 업로드 완료 (Post ID: %s)", post_id)
+        try:
+            posted_marker(bucket, now).upload_from_string("ok")
+        except Exception as e:  # noqa: BLE001
+            log.warning("게시 완료 표시 저장 실패(게시는 완료됨): %s", e)
     finally:
         if blob is not None:
             try:
