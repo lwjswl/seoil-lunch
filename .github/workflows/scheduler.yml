@@ -1,44 +1,65 @@
 name: 서버 자동 실행기
+
 on:
   schedule:
-    - cron: '47 20 * * *'
-  workflow_dispatch: # 깃허브 웹 페이지에서 수동으로 즉시 실행 가능
+    # UTC 일~목 21:10 = 한국 월~금 06:10
+    # 실행이 밀려도 스크립트가 07:00(KST)까지 기다렸다가 게시합니다.
+    - cron: '10 21 * * 0-4'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '인스타 업로드 없이 이미지만 생성 (테스트)'
+        type: boolean
+        default: false
+
+# 같은 워크플로우가 겹쳐 돌아 중복 게시되는 것을 방지
+concurrency:
+  group: haksik-bot
+  cancel-in-progress: false
+
 jobs:
   run-crawler:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10'
-        cache: 'pip'
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-    - name: Install Playwright Browsers
-      run: playwright install chromium --with-deps
-    - name: Create GCP Service Account JSON File
-      run: |
-        echo '${{ secrets.GCP_SA_KEY }}' > seoil-hakshikbot-826147efed61.json
-    # 5. 파이썬 크롤링 및 이미지 생성 스크립트 실행
-    - name: Run Python Script
-      env:
-        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        INSTAGRAM_ACCOUNT_ID: ${{ secrets.INSTAGRAM_ACCOUNT_ID }}
-        ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
-        DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
-      run: python main.py
-    # 6. 생성된 이미지/결과물을 Artifact로 저장 (새로 추가된 부분)
-    - name: 테스트용 이미지 다운로드 링크 생성 (Artifacts)
-      uses: actions/upload-artifact@v4
-      if: always() # 스크립트에 에러가 나더라도 중간 생성물(menu.png 등)을 확인할 수 있게 설정
-      with:
-        name: haksik-test-result
-        path: |
-          inst_feed.png
-          temp_result.html
-          menu.png
-        retention-days: 1 # 저장 용량 관리를 위해 1일 후 자동 삭제
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Install Playwright Browsers
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run Python Script
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INSTAGRAM_ACCOUNT_ID: ${{ secrets.INSTAGRAM_ACCOUNT_ID }}
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          PUBLISH_AT: '07:00'
+        run: python main.py
+
+      # 에러가 나도 중간 생성물을 확인할 수 있게 항상 저장
+      - name: 테스트용 이미지 다운로드 링크 생성 (Artifacts)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: haksik-test-result
+          path: |
+            inst_feed.png
+            temp_result.html
+            menu.png
+            menu_original.*
+          if-no-files-found: ignore
+          retention-days: 1
