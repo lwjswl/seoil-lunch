@@ -1,159 +1,249 @@
+"""서일대 학식 카드뉴스 자동 게시 봇.
+
+흐름:
+  평일/공휴일 확인 → 학교 게시판에서 식단 글 찾기 → 스크린샷 → Gemini로 오늘 메뉴 추출
+  → 카드 이미지 렌더링 → GCS 업로드 → 인스타 컨테이너 생성
+  → (PUBLISH_AT 시각까지 대기) → 게시
+
+환경변수:
+  GEMINI_API_KEY, INSTAGRAM_ACCOUNT_ID, ACCESS_TOKEN, DATA_GO_KR_API_KEY
+  GCP_SA_KEY    : 서비스 계정 JSON 내용 (없으면 로컬 키 파일 사용)
+  DRY_RUN       : "true"면 이미지만 만들고 업로드/게시 안 함 (기본 false)
+  PUBLISH_AT    : 게시 목표 시각 KST "HH:MM" (기본 07:00, 빈 값이면 대기 없이 즉시)
+  MAX_WAIT_MIN  : 이 시간(분)보다 오래 기다려야 하면 대기하지 않고 즉시 게시 (기본 90)
+"""
+import json
+import logging
+import mimetypes
 import os
+import re
 import sys
 import time
-import json
-import requests
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from google import genai
+from google.cloud import storage
 from google.genai import types
 from google.genai.errors import APIError
-from google.cloud import storage
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-# ---------------------------------------------------------
-# 🧪 테스트 모드 설정
-# True : 인스타에 업로드하지 않고 inst_feed.png 파일만 생성/확인
-# False: 실제 운영 (GCS 업로드 및 인스타그램 최종 업로드 수행)
-# ---------------------------------------------------------
-DRY_RUN = False  
+# ---------------------------------------------------------------- 설정
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-env_path = os.path.join(current_dir, '.env')
-load_dotenv(env_path)
+DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() == "true"
+PUBLISH_AT = os.getenv("PUBLISH_AT", "07:00").strip()
+MAX_WAIT_MIN = int(os.getenv("MAX_WAIT_MIN", "90"))
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-INSTAGRAM_ACCOUNT_ID = os.getenv("INSTAGRAM_ACCOUNT_ID")
-ACCESS_TOKEN = os.getenv("ACCESS_TOKEN")
-DATA_GO_KR_API_KEY = os.getenv("DATA_GO_KR_API_KEY")
-client = genai.Client(api_key=GEMINI_API_KEY)
+KST = timezone(timedelta(hours=9))
+WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
 
-# ☁️ 구글 클라우드 스토리지(GCS) 설정
-GCP_KEY_PATH = "seoil-hakshikbot-826147efed61.json"
+SITE_ROOT = "https://www.seoil.ac.kr"
+BOARD_URL = f"{SITE_ROOT}/seoil/598/subview.do"
+HOLIDAY_URL = "http://apis.data.go.kr/B090041/openapi/service/SpcdeInfoService/getHoliDeInfo"
+MENU_KEYWORDS = ("학생식당", "메뉴", "식단")
+CONTENT_SELECTORS = (".artclView", ".board-view-content", ".view-con", ".bbsV-cont")
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+RETRYABLE_GEMINI_CODES = {429, 500, 502, 503, 504}
+
+# 자주 틀리게 읽히는 글자 교정 (잘못 읽힌 것 → 올바른 것). 발견할 때마다 추가하세요.
+CORRECTIONS = {"각두기": "깍두기", "뿜따": "뽕따"}
+
+# 이번 주 식단 글이 아직 안 올라왔을 때 기다리며 다시 확인하는 최대 시간(분)과 간격(초)
+POST_WAIT_MIN = int(os.getenv("POST_WAIT_MIN", "40"))
+POST_POLL_SEC = 180
+
+GCP_KEY_FILE = "seoil-hakshikbot-826147efed61.json"
 BUCKET_NAME = "seoil-haksik-bucket"
 
-# 📅 날짜 및 요일 구하기
-KST = timezone(timedelta(hours=9))
-today_dt = datetime.now(KST)
-weekdays = ["월", "화", "수", "목", "금", "토", "일"]
-current_weekday_idx = today_dt.weekday()
-today_target = weekdays[current_weekday_idx]
-display_date = f"{today_dt.strftime('%Y년 %m월 %d일')} ({today_target})"
+GRAPH_VERSION = "v23.0"
+GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_VERSION}"
 
-if current_weekday_idx >= 5:
-    print(f"📢 오늘은 {today_target}요일(주말)이므로 인스타그램 카드뉴스를 제작하지 않습니다.")
-    exit()
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-print(f"📅 작업 시작 - {display_date}")
-if DRY_RUN:
-    print("🧪 [테스트 모드 활성화] 인스타그램 업로드 없이 이미지 파일만 생성합니다.\n")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("haksik")
 
-# 🛠️ 추가 기능: 한국천문연구원 특일 정보 조회 API를 통한 공휴일 체크
-print("🔍 한국천문연구원 특일 API 확인 중 (법정 공휴일/선거일 등)...")
-sol_year = today_dt.strftime('%Y')
-sol_month = today_dt.strftime('%m')
-sol_day = today_dt.strftime('%d')
 
-holiday_url = "http://apis.data.go.kr/B090041/openapi/service/SpcdeInfoService/getHoliDeInfo"
-holiday_params = {
-    'serviceKey': DATA_GO_KR_API_KEY,
-    'solYear': sol_year,
-    'solMonth': sol_month,
-    '_type': 'json' 
-}
+# ---------------------------------------------------------------- 공통 유틸
+class NoRetry(Exception):
+    """재시도해도 소용없는 오류 (인증 실패 등)."""
 
-try:
-    hol_res = requests.get(holiday_url, params=holiday_params, timeout=10)
-    is_holiday_today = False
-    
-    if hol_res.status_code == 200:
+
+def retry(func, *, tries=4, base_delay=2, what="작업"):
+    """지수 백오프 재시도. 마지막 시도까지 실패하면 예외를 그대로 던진다."""
+    for attempt in range(1, tries + 1):
         try:
-            hol_data = hol_res.json()
-            items = hol_data.get('response', {}).get('body', {}).get('items', {})
-            
-            if items:
-                item_list = items.get('item', [])
-                if isinstance(item_list, dict):
-                    item_list = [item_list]
-                    
-                for item in item_list:
-                    if str(item.get('locdate')) == f"{sol_year}{sol_month}{sol_day}" and item.get('isHoliday') == 'Y':
-                        print(f"📢 오늘은 법정 공휴일([{item.get('dateName')}]입니다. 코드 실행을 중단합니다.")
-                        is_holiday_today = True
-                        break
-        except json.JSONDecodeError:
-            root = ET.fromstring(hol_res.text)
-            for item in root.findall('.//item'):
-                locdate = item.find('locdate').text if item.find('locdate') is not None else ""
-                is_holiday = item.find('isHoliday').text if item.find('isHoliday') is not None else ""
-                date_name = item.find('dateName').text if item.find('dateName') is not None else "공휴일"
-                
-                if locdate == f"{sol_year}{sol_month}{sol_day}" and is_holiday == 'Y':
-                    print(f"📢 오늘은 법정 공휴일([{date_name}])입니다. 코드 실행을 중단합니다.")
-                    is_holiday_today = True
-                    break
-                    
-    if is_holiday_today:
-        exit()
-    print("✅ 공휴일 검증 완료 (정상 영업일)")
-
-except Exception as e:
-    print(f"⚠️ 공휴일 API 조회 중 오류 발생(무시하고 계속 진행): {e}")
+            return func()
+        except NoRetry:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if attempt == tries:
+                raise
+            delay = base_delay * 2 ** (attempt - 1)
+            log.warning("%s 실패 (%d/%d): %s → %d초 후 재시도", what, attempt, tries, e, delay)
+            time.sleep(delay)
 
 
-# 🌐 서일대학교 학식 게시판 크롤링 시작
-print("🌐 서일대학교 학식 게시판 확인 중...")
-URL = "https://www.seoil.ac.kr/seoil/598/subview.do" 
-headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+def http_get(url, **kwargs):
+    def call():
+        res = requests.get(url, headers=HEADERS, timeout=20, **kwargs)
+        res.raise_for_status()
+        return res
 
-response = requests.get(URL, headers=headers)
-soup = BeautifulSoup(response.text, 'html.parser')
-subjects = soup.find_all('td', class_='td-subject')
+    return retry(call, what="HTTP 요청")
 
-target_url = None
-for sub in subjects:
-    link_tag = sub.find('a')
-    if not link_tag:
-        continue
-    title_text = link_tag.find('strong').get_text().strip() if link_tag.find('strong') else link_tag.get_text().strip()
 
-    if any(keyword in title_text for keyword in ['학생식당', '메뉴', '식단']):
-        sub_url = link_tag.get('href')
-        target_url = f"https://www.seoil.ac.kr{sub_url}"
-        break
+def require_env(*names):
+    missing = [n for n in names if not os.getenv(n)]
+    if missing:
+        raise RuntimeError(f"필수 환경변수가 없습니다: {', '.join(missing)}")
 
-if not target_url:
-    print("🚨 오늘자 식단표 게시글을 찾지 못했습니다. 종료합니다.")
-    exit()
 
-# JS 렌더링
-print(f"🌐 Playwright로 게시글 스크린샷 캡처 중: {target_url}")
-with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
-    page = browser.new_page(viewport={"width": 1280, "height": 900})
-    page.goto(target_url, wait_until="networkidle")
+# ---------------------------------------------------------------- 1) 공휴일 확인
+def _holiday_rows(res):
+    """(locdate, isHoliday, dateName) 목록. JSON 우선, 실패하면 XML로 파싱."""
+    try:
+        items = res.json().get("response", {}).get("body", {}).get("items") or {}
+        rows = items.get("item", []) if isinstance(items, dict) else []
+        if isinstance(rows, dict):
+            rows = [rows]
+        return [(str(r.get("locdate")), r.get("isHoliday"), r.get("dateName", "공휴일")) for r in rows]
+    except ValueError:
+        root = ET.fromstring(res.text)
+        return [
+            (i.findtext("locdate", ""), i.findtext("isHoliday", ""), i.findtext("dateName", "공휴일"))
+            for i in root.findall(".//item")
+        ]
 
-    content_el = page.query_selector('.artclView') or page.query_selector('.board-view-content') or page.query_selector('.view-con') or page.query_selector('.bbsV-cont')
-    if content_el:
-        print("  ✅ 본문 영역 찾음 → 본문만 캡처")
-        content_el.screenshot(path="menu.png")
-    else:
-        print("  ⚠️ 본문 영역 못 찾음 → 전체 페이지 캡처")
-        page.screenshot(path="menu.png", full_page=True)
 
-    browser.close()
+def is_public_holiday(now):
+    """공휴일이면 True. API 오류는 무시하고 False (게시를 막지 않기 위해)."""
+    try:
+        params = {
+            "serviceKey": os.getenv("DATA_GO_KR_API_KEY"),
+            "solYear": now.strftime("%Y"),
+            "solMonth": now.strftime("%m"),
+            "_type": "json",
+        }
+        res = http_get(HOLIDAY_URL, params=params)
+        today = now.strftime("%Y%m%d")
+        for locdate, is_holiday, name in _holiday_rows(res):
+            if locdate == today and is_holiday == "Y":
+                log.info("오늘은 법정 공휴일(%s)입니다.", name)
+                return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("공휴일 API 조회 실패(무시하고 진행): %s", e)
+    return False
 
-print("✅ 식단표 스크린샷 캡처 완료")
 
-with open("menu.png", "rb") as f:
-    image_bytes = f.read()
+# ---------------------------------------------------------------- 2) 식단 게시글 찾기/캡처
+def expected_week_label(now):
+    """게시글 제목 규칙 '주간메뉴(12월 2주)'에 맞춘 이번 주 라벨 (예: '12월2주').
 
-image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/png")
+    그 주 금요일이 속한 달과, 그 금요일의 '몇째 주'를 기준으로 합니다.
+    (예: 11/30~12/4 → 12월 1주, 12/7~12/11 → 12월 2주)
+    """
+    friday = now + timedelta(days=4 - now.weekday())
+    return f"{friday.month}월{(friday.day - 1) // 7 + 1}주"
 
-prompt = f"""
-이 이미지는 대학 학식 식단표입니다. [{today_target}요일]에 해당하는 메뉴만 추출하세요.
+
+def find_menu_post_url(now):
+    """이번 주 식단 글을 찾는다. 아직 안 올라왔으면 POST_WAIT_MIN분 동안 다시 확인."""
+    label = expected_week_label(now)
+    deadline = time.time() + POST_WAIT_MIN * 60
+    while True:
+        soup = BeautifulSoup(http_get(BOARD_URL).text, "html.parser")
+        for td in soup.select("td.td-subject"):
+            link = td.find("a")
+            if not link or not link.get("href"):
+                continue
+            strong = link.find("strong")
+            title = (strong or link).get_text().strip()
+            squeezed = re.sub(r"\s+", "", title)
+            if any(k in title for k in MENU_KEYWORDS) and label in squeezed:
+                log.info("식단 게시글: %s", title)
+                return urljoin(SITE_ROOT, link["href"])
+        if time.time() >= deadline:
+            return None
+        log.info("'%s' 식단 글이 아직 없어 %d초 뒤 다시 확인합니다.", label, POST_POLL_SEC)
+        time.sleep(POST_POLL_SEC)
+
+
+def _save_original_image(page, el):
+    """본문 안에서 가장 큰 이미지를 원본 그대로 받아 저장. 실패하면 None.
+
+    '다운로드 막기'는 보통 우클릭/저장 차단이라, 브라우저가 불러온 이미지 주소로
+    직접 요청하면 원본을 받을 수 있는 경우가 많습니다.
+    """
+    best, best_area = None, 0
+    for img in el.query_selector_all("img"):
+        area = img.evaluate("e => e.naturalWidth * e.naturalHeight")
+        if area > best_area:
+            best, best_area = img, area
+    if best is None or best_area < 300 * 300:
+        return None
+    src = best.get_attribute("src")
+    if not src or src.startswith("data:"):
+        return None
+    resp = page.context.request.get(urljoin(page.url, src), headers={"Referer": page.url})
+    ctype = resp.headers.get("content-type", "").split(";")[0].strip()
+    if not resp.ok or not ctype.startswith("image/"):
+        return None
+    out = BASE_DIR / f"menu_original{mimetypes.guess_extension(ctype) or '.png'}"
+    out.write_bytes(resp.body())
+    return out
+
+
+def capture_menu(url):
+    """식단표 이미지를 확보해 파일 경로를 돌려준다. (원본 다운로드 → 안 되면 3배율 캡처)"""
+    shot = BASE_DIR / "menu.png"
+
+    def call():
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900}, device_scale_factor=3)
+                page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=15_000)
+                except PlaywrightTimeoutError:
+                    log.warning("networkidle 대기 초과 → 현재 상태로 진행")
+                for selector in CONTENT_SELECTORS:
+                    el = page.query_selector(selector)
+                    if not el:
+                        continue
+                    try:
+                        saved = _save_original_image(page, el)
+                        if saved:
+                            log.info("원본 이미지 확보: %s", saved.name)
+                            return saved
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("원본 이미지 받기 실패 → 스크린샷으로 대체: %s", e)
+                    log.info("본문 영역(%s)을 3배율로 캡처", selector)
+                    el.screenshot(path=str(shot))
+                    return shot
+                log.warning("본문 영역을 못 찾아 전체 페이지를 캡처합니다.")
+                page.screenshot(path=str(shot), full_page=True)
+                return shot
+            finally:
+                browser.close()
+
+    return retry(call, tries=3, what="식단표 확보")
+
+
+# ---------------------------------------------------------------- 3) Gemini로 메뉴 추출
+def build_prompt(weekday, display_date):
+    return f"""
+이 이미지는 대학 학식 식단표입니다. [{weekday}요일]에 해당하는 메뉴만 추출하세요.
 각 메뉴는 <br>로 구분해야합니다.
 
 [매핑 규칙]
@@ -165,7 +255,7 @@ prompt = f"""
 
 [제외 사항]
 - 괄호 등에 들어있는 원산지 표기는 제외하고 출력해야 합니다. (예: (돈육:미국산) 제외)
-- `는 텍스트 추출제서 제외하세요. (예: 치킨버거(O) `치킨버거(X) `치킨버거`(X))
+- `는 텍스트 추출에서 제외하세요. (예: 치킨버거(O) `치킨버거(X) `치킨버거`(X))
 - '라이트한 한끼'는 텍스트 추출에서 제외하세요.
 
 한국어 음식명 추출 시 주의사항:
@@ -185,151 +275,207 @@ prompt = f"""
 }}
 """
 
-print("🔍 제미나이 데이터 분석 및 코너 맵핑 중...")
 
-max_retries = 5
-base_delay = 2
-response = None
+def extract_menu(image_path, weekday, display_date):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
+    image_part = types.Part.from_bytes(data=image_path.read_bytes(), mime_type=mime)
+    prompt = build_prompt(weekday, display_date)
 
-for attempt in range(max_retries):
-    try:
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=[image_part, prompt],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        break
-    except APIError as e:
-        if e.code == 503 or "503" in str(e):
-            delay = base_delay * (2 ** attempt)
-            print(f"⚠️ Gemini API 503 에러 발생 (시도 {attempt + 1}/{max_retries}). {delay}초 후 재시도합니다...")
-            time.sleep(delay)
-        else:
-            raise e
-    except Exception as e:
-        raise e
-
-if not response:
-    print("❌ Gemini API 재시도 횟수를 초과하여 실행을 중단합니다.")
-    exit()
-
-try:
-    cleaned_data = json.loads(response.text)
-    
-    if cleaned_data.get("is_holiday") is True:
-        print(f"📢 제미나이 분석 결과 오늘({display_date})은 학교 자체 휴무일입니다. 실행을 중단합니다.")
-        exit()
-
-    menu_html_blocks = ""
-    for item in cleaned_data.get("menus", []):
-        corner = item.get("corner")
-        menu_name = item.get("menu_name", "").strip().replace('\n', '<br>')
-        
-        if menu_name and "미운영" not in menu_name and "품절" not in menu_name:
-            menu_html_blocks += f"""
-            <div class="corner-column">
-                <div class="corner-title">{corner} 코너</div>
-                <div class="menu-content">{menu_name}</div>
-            </div>
-            """
-
-    template_path = os.path.join(current_dir, "card_template.html")
-    with open(template_path, "r", encoding="utf-8") as f:
-        template_html = f.read()
-
-    rendered_html = template_html.replace("{{CURRENT_DATE}}", display_date)\
-                                 .replace("{{MENU_CONTAINERS}}", menu_html_blocks)
-
-    result_path = os.path.join(current_dir, "temp_result.html")
-    with open(result_path, "w", encoding="utf-8") as f:
-        f.write(rendered_html)
-
-    print("📸 고화질 인스타 단일 이미지 생성 시작...")
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.goto(f"file://{result_path}")
-        page.set_viewport_size({"width": 1080, "height": 1440})
-        
-        # 카드 1장(#main-card) 캡처
-        output_image_path = os.path.join(current_dir, "inst_feed.png")
-        page.locator("#main-card").screenshot(path=output_image_path)
-        browser.close()
-        
-    print(f"🎉 카드뉴스 이미지 생성 완료! 파일 경로: {output_image_path}")
-
-    # =========================================================
-    # 🧪 DRY_RUN (테스트 모드) 분기 처리
-    # =========================================================
-    if DRY_RUN:
-        print("\n" + "="*50)
-        print("🧪 [DRY_RUN 완료] 실제 인스타그램에 업로드되지 않았습니다.")
-        print(f"🖼️ 생성된 이미지 위치: {output_image_path}")
-        print(f"🌐 생성된 HTML 위치: {result_path}")
-        print("="*50 + "\n")
-        
-        # (선택 사항) 로컬 환경(Windows/Mac)인 경우 완성된 이미지 자동 실행
+    def call():
         try:
-            if sys.platform == "win32":
-                os.startfile(output_image_path)
-            elif sys.platform == "darwin": # macOS
-                os.system(f"open '{output_image_path}'")
-        except Exception:
-            pass
+            resp = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[image_part, prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0,
+                ),
+            )
+        except APIError as e:
+            if e.code in RETRYABLE_GEMINI_CODES:
+                raise
+            raise NoRetry(f"Gemini API 오류: {e}") from e
+        data = json.loads(resp.text)  # JSON이 깨졌으면 예외 → 재시도
+        if not isinstance(data, dict):
+            raise ValueError("Gemini 응답이 JSON 객체가 아닙니다.")
+        return data
 
-        # 테스트 모드이므로 여기서 스크립트 종료
-        sys.exit(0)
+    return retry(call, tries=5, what="Gemini 분석")
 
-    # =========================================================
-    # 🚀 실제 운영 모드 (DRY_RUN = False 인 경우만 아래 실행)
-    # =========================================================
 
-    # ☁️ 구글 클라우드 스토리지(GCS) 단일 이미지 업로드
-    print("☁️ 구글 클라우드 스토리지(GCS)에 임시 이미지 업로드 중...")
-    storage_client = storage.Client.from_service_account_json(os.path.join(current_dir, GCP_KEY_PATH))
-    bucket = storage_client.bucket(BUCKET_NAME)
+def build_menu_html(data):
+    blocks = []
+    for item in data.get("menus", []):
+        corner = item.get("corner")
+        menu = (item.get("menu_name") or "").strip().replace("\n", "<br>")
+        for wrong, right in CORRECTIONS.items():
+            menu = menu.replace(wrong, right)
+        if menu and "미운영" not in menu and "품절" not in menu:
+            blocks.append(
+                f'<div class="corner-column">'
+                f'<div class="corner-title">{corner} 코너</div>'
+                f'<div class="menu-content">{menu}</div>'
+                f"</div>"
+            )
+    return "\n".join(blocks)
 
-    today_str = today_dt.strftime('%Y%m%d')
-    blob = bucket.blob(f"feeds/{today_str}_feed.png")
-    blob.upload_from_filename("inst_feed.png")
-    IMAGE_URL = blob.public_url
 
-    # 🚀 인스타그램 Graph API 단일 이미지 업로드
-    print("🚀 인스타그램 업로드 프로세스 시작...")
-    
-    # 캡션용 요일 전체 이름
-    weekdays_full = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
-    caption_date = f"{today_dt.strftime('%Y년 %m월 %d일')} {weekdays_full[current_weekday_idx]}"
-    caption = f"🍱 {caption_date}\n오늘의 학식입니다!\n#서일 #서일대 #학식"
+# ---------------------------------------------------------------- 4) 카드 이미지 렌더링
+def render_card(menu_html, display_date):
+    template = (BASE_DIR / "card_template.html").read_text(encoding="utf-8")
+    html = template.replace("{{CURRENT_DATE}}", display_date).replace("{{MENU_CONTAINERS}}", menu_html)
+    html_path = BASE_DIR / "temp_result.html"
+    html_path.write_text(html, encoding="utf-8")
+    out = BASE_DIR / "inst_feed.png"
 
-    base_url = f"https://graph.facebook.com/v19.0/{INSTAGRAM_ACCOUNT_ID}"
+    def call():
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 1440})
+                page.goto(html_path.as_uri(), wait_until="load", timeout=60_000)
+                page.evaluate("document.fonts.ready.then(() => true)")  # 웹폰트 로딩 대기
+                page.locator("#main-card").screenshot(path=str(out))
+            finally:
+                browser.close()
 
-    
-    res = requests.post(f"{base_url}/media", data={
-        'image_url': IMAGE_URL, 
-        'caption': caption,
-        'access_token': ACCESS_TOKEN
-    }).json()
-    
-    container_id = res.get('id')
-    
-    if container_id:
-        time.sleep(5) 
-        publish_res = requests.post(f"{base_url}/media_publish", data={
-            'creation_id': container_id, 
-            'access_token': ACCESS_TOKEN
-        }).json()
-        
-        if "id" in publish_res:
-            print(f"✨ 인스타그램 단일 이미지 업로드 완료! (Post ID: {publish_res['id']})")
-            
-            print("🗑️ 클라우드 용량 확보를 위해 임시 이미지를 삭제합니다...")
-            blob.delete()
-            print("✨ GCS 용량 초기화 완료! (언제나 0MB 유지)")
-        else:
-            print(f"❌ 최종 발행 실패: {publish_res}")
+    retry(call, tries=3, what="카드 렌더링")
+    return out
+
+
+# ---------------------------------------------------------------- 5) 업로드/게시
+def gcs_client():
+    raw = os.getenv("GCP_SA_KEY")
+    if raw:
+        return storage.Client.from_service_account_info(json.loads(raw))
+    return storage.Client.from_service_account_json(str(BASE_DIR / GCP_KEY_FILE))
+
+
+def upload_to_gcs(image_path, now):
+    blob = gcs_client().bucket(BUCKET_NAME).blob(f"feeds/{now:%Y%m%d}_feed.png")
+    retry(lambda: blob.upload_from_filename(str(image_path)), what="GCS 업로드")
+    return blob
+
+
+def graph_request(method, path, **params):
+    params["access_token"] = os.environ["ACCESS_TOKEN"]
+    kwargs = {"data": params} if method == "POST" else {"params": params}
+    res = requests.request(method, f"{GRAPH_BASE}/{path}", timeout=30, **kwargs)
+    try:
+        body = res.json()
+    except ValueError:
+        body = {"raw": res.text[:300]}
+    if not res.ok or "error" in body:
+        raise RuntimeError(f"Graph API 오류 ({res.status_code}): {body}")
+    return body
+
+
+def wait_container_ready(container_id, timeout=120):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status = graph_request("GET", container_id, fields="status_code").get("status_code")
+        if status == "FINISHED":
+            return
+        if status in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"미디어 컨테이너 상태 이상: {status}")
+        time.sleep(3)
+    raise TimeoutError("미디어 컨테이너 준비 시간 초과")
+
+
+def wait_for_publish_time():
+    """PUBLISH_AT(KST)까지 대기. 이미 지났거나 너무 오래 기다려야 하면 바로 진행."""
+    if not PUBLISH_AT:
+        return
+    hour, minute = map(int, PUBLISH_AT.split(":"))
+    now = datetime.now(KST)
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    wait = (target - now).total_seconds()
+    if wait <= 0:
+        log.info("게시 목표 시각(%s)이 이미 지나 즉시 게시합니다.", PUBLISH_AT)
+    elif wait > MAX_WAIT_MIN * 60:
+        log.info("목표 시각까지 %d분 남아 대기 한도(%d분) 초과 → 즉시 게시합니다.", wait // 60, MAX_WAIT_MIN)
     else:
-        print(f"❌ 미디어 컨테이너 생성 실패: {res}")
+        log.info("게시 목표 시각 %s까지 %d분 %d초 대기합니다.", PUBLISH_AT, wait // 60, wait % 60)
+        time.sleep(wait)
 
-except Exception as e:
-    print(f"❌ 처리 중 에러 발생: {e}")
+
+def post_to_instagram(image_url, caption):
+    account = os.environ["INSTAGRAM_ACCOUNT_ID"]
+    container = retry(
+        lambda: graph_request("POST", f"{account}/media", image_url=image_url, caption=caption),
+        what="미디어 컨테이너 생성",
+    )["id"]
+    wait_container_ready(container)
+    wait_for_publish_time()
+    result = retry(
+        lambda: graph_request("POST", f"{account}/media_publish", creation_id=container),
+        tries=3,
+        what="인스타 게시",
+    )
+    return result["id"]
+
+
+# ---------------------------------------------------------------- 메인
+def main():
+    require_env("GEMINI_API_KEY")
+    if not DRY_RUN:
+        require_env("INSTAGRAM_ACCOUNT_ID", "ACCESS_TOKEN")
+
+    now = datetime.now(KST)
+    weekday = WEEKDAYS[now.weekday()]
+    display_date = f"{now:%Y년 %m월 %d일} ({weekday})"
+    log.info("작업 시작 - %s%s", display_date, " [DRY_RUN]" if DRY_RUN else "")
+
+    if now.weekday() >= 5:
+        log.info("주말이라 제작하지 않습니다.")
+        return 0
+    if is_public_holiday(now):
+        return 0
+
+    post_url = find_menu_post_url(now)
+    if not post_url:
+        log.error("이번 주 식단 글('%s')을 찾지 못했습니다.", expected_week_label(now))
+        return 1
+
+    menu_png = capture_menu(post_url)
+    data = extract_menu(menu_png, weekday, display_date)
+
+    if data.get("is_holiday") is True:
+        log.info("식단표상 오늘은 휴무일입니다. 종료합니다.")
+        return 0
+
+    menu_html = build_menu_html(data)
+    if not menu_html:
+        log.error("추출된 메뉴가 없어 게시하지 않습니다. 응답: %s", data)
+        return 1
+
+    card = render_card(menu_html, display_date)
+    log.info("카드 이미지 생성 완료: %s", card)
+
+    if DRY_RUN:
+        log.info("[DRY_RUN] 업로드/게시 없이 종료합니다.")
+        return 0
+
+    caption = f"🍱 {now:%Y년 %m월 %d일} {weekday}요일\n오늘의 학식입니다!\n#서일 #서일대 #학식"
+    blob = None
+    try:
+        blob = upload_to_gcs(card, now)
+        post_id = post_to_instagram(blob.public_url, caption)
+        log.info("인스타그램 업로드 완료 (Post ID: %s)", post_id)
+    finally:
+        if blob is not None:
+            try:
+                blob.delete()
+                log.info("GCS 임시 이미지 삭제 완료")
+            except Exception as e:  # noqa: BLE001
+                log.warning("GCS 임시 이미지 삭제 실패: %s", e)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001
+        log.exception("처리 중 오류 발생")
+        sys.exit(1)  # Actions를 '실패'로 표시해 알림을 받을 수 있게 함
