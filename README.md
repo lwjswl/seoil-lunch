@@ -1,6 +1,8 @@
 # 서일대학교 학식 업로더
 
-서일대학교 학생식당의 오늘 메뉴를 카드뉴스로 만들어 인스타그램 [@seoil_haksik](https://www.instagram.com/seoil_haksik)에 올립니다.
+서일대학교 학생식당의 오늘 메뉴를 카드뉴스로 만들어 인스타그램 [@seoil_haksik](https://www.instagram.com/seoil_haksik)에 업로드합니다.
+
+학교의 공식 계정 및 서비스가 아닌 개인 프로젝트입니다. 
 
 ## 만든 이유
 
@@ -9,8 +11,6 @@
 학교 홈페이지에 올라오는 학식 이미지를 Gemini를 통해 추출하여 아침 7시에 게시합니다.
 
 원본 식단표는 [학교 홈페이지 게시판](https://www.seoil.ac.kr/seoil/598/subview.do)에서 확인할 수 있습니다.
-
-학교의 공식 계정 및 서비스가 아닌 개인 프로젝트입니다. 
 
 ---
 
