@@ -5,7 +5,7 @@ on:
   workflow_dispatch: # 깃허브 웹 페이지에서 수동으로 즉시 실행 가능
 jobs:
   run-crawler:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
