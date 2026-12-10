@@ -10,6 +10,8 @@
 
 원본 식단표는 [학교 홈페이지 게시판](https://www.seoil.ac.kr/seoil/598/subview.do)에서 확인할 수 있습니다.
 
+---
+
 ## 동작 방식
 
 평일 아침 6시 30분경 실행되고, 오전 7시에 게시합니다. 주말, 공휴일, 식단표상 휴무일에는 게시하지 않습니다.
@@ -22,6 +24,8 @@
 GitHub Actions를 cron-job.org가 호출하는 방식으로 실행하며, 백업으로 Actions 자체 스케줄도 걸려 있습니다. 중복 게시는 `concurrency` 설정과 GCS의 게시 완료 표시로 막습니다.
 
 **사용 기술**: Python, Playwright, BeautifulSoup, Gemini API, Google Cloud Storage, Instagram Graph API, GitHub Actions
+
+---
 
 ## 실행
 
@@ -37,10 +41,14 @@ python main.py
 
 `DRY_RUN=true`로 실행하면 게시 없이 이미지만 생성하며, 이때는 `GEMINI_API_KEY`만 있으면 됩니다.
 
+---
+
 ## 문의
 
 - 인스타그램 DM: [@seoil_haksik](https://www.instagram.com/seoil_haksik)
 - 버그, 메뉴 오인식 제보: [Issues](https://github.com/lwjswl/seoil-lunch/issues)
+
+---
 
 ## 라이선스
 
